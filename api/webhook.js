@@ -1,25 +1,54 @@
 const userStates = new Map();
 
+// ================== ПОЛЬЗОВАТЕЛИ И ПРАВА ==================
+// Ключ — логин в Яндекс 360.
+// queue / assignee — личная очередь и исполнитель в Трекере.
+// bitrixAssignedById — ID ответственного в Битриксе (null = нет CRM).
+// access — какие кнопки видит и может нажимать пользователь:
+//   personal — «Трекер: личная задача»
+//   montazh  — «Трекер: замер / монтаж»
+//   crm      — «CRM: новый лид»
+//   qr       — «QR: оплата физ»
+//   templates — «Шаблоны»
+// Кого нет в этом списке — бот не обслуживает.
 const USERS = {
+  // Данил — администратор, доступ ко всему
   "danil@panelgroup.ru": {
+    name: "Данил",
     queue: "DANILVITT",
     assignee: "danil",
     tag: "from_bot_personal",
-    bitrixAssignedById: 22
+    bitrixAssignedById: 22,
+    access: { personal: true, montazh: true, crm: true, qr: true, templates: true }
   },
+
+  // Тимофей — топ-менеджер (stylevel.ru, шпонпанели.рф)
   "timothy@panelgroup.ru": {
+    name: "Тимофей",
     queue: "TIMOFEICHETIN",
     assignee: "timothy",
     tag: "from_bot_personal",
-    bitrixAssignedById: 1897
+    bitrixAssignedById: 1897,
+    access: { personal: true, montazh: true, crm: true, qr: true, templates: true }
   },
-  "daria@panelgroup.ru": {
-    queue: "DARIAISAEVA",
-    assignee: "daria",
+
+  // Алексей — топ-менеджер (мистеркрафт.рф, Shpon Panel)
+  // CRM пока выключена. Когда будет готова: впиши его ID из Битрикса
+  // в bitrixAssignedById и поставь crm: true
+  "aleksey@panelgroup.ru": {
+    name: "Алексей",
+    queue: "ALEKSEJIVANOV",
+    assignee: "aleksey",
     tag: "from_bot_personal",
-    bitrixAssignedById: 3482
+    bitrixAssignedById: null,
+    access: { personal: true, montazh: true, crm: false, qr: true, templates: true }
   }
 };
+
+function can(login, right) {
+  return Boolean(USERS[login]?.access?.[right]);
+}
+// ==========================================================
 
 const TEMPLATE_FILES = {
   card: {
@@ -40,17 +69,22 @@ async function sendBotMessage(login, text, menu = "main") {
   const body = { login, text };
 
   if (menu === "main") {
-    body.suggest_buttons = {
-      layout: "true",
-      persist: true,
-      buttons: [
-        [{ title: "Трекер: личная задача", directives: [{ type: "server_action", name: "create_personal_task" }] }],
-        [{ title: "Трекер: замер / монтаж", directives: [{ type: "server_action", name: "create_montazh_task" }] }],
-        [{ title: "CRM: новый лид", directives: [{ type: "server_action", name: "create_bitrix_lead" }] }],
-        [{ title: "QR: оплата физ", directives: [{ type: "server_action", name: "send_qr_payment_fiz" }] }],
-        [{ title: "Шаблоны", directives: [{ type: "server_action", name: "open_templates" }] }]
-      ]
-    };
+    // Каждый видит только те кнопки, на которые у него есть право
+    const allButtons = [
+      { right: "personal", title: "Трекер: личная задача", action: "create_personal_task" },
+      { right: "montazh", title: "Трекер: замер / монтаж", action: "create_montazh_task" },
+      { right: "crm", title: "CRM: новый лид", action: "create_bitrix_lead" },
+      { right: "qr", title: "QR: оплата физ", action: "send_qr_payment_fiz" },
+      { right: "templates", title: "Шаблоны", action: "open_templates" }
+    ];
+
+    const buttons = allButtons
+      .filter((b) => can(login, b.right))
+      .map((b) => [{ title: b.title, directives: [{ type: "server_action", name: b.action }] }]);
+
+    if (buttons.length > 0) {
+      body.suggest_buttons = { layout: "true", persist: true, buttons };
+    }
   }
 
   if (menu === "templates") {
@@ -297,12 +331,38 @@ export default async function handler(req, res) {
 
     const user = USERS[login];
 
-    if (action === "create_personal_task") {
-      if (!user) {
-        await sendBotMessage(login, "Ты не настроен", "main");
-        return res.status(200).end();
-      }
+    // Посторонних не обслуживаем
+    if (!login) return res.status(200).end();
 
+    if (!user) {
+      userStates.delete(login);
+      await sendBotMessage(
+        login,
+        "У тебя нет доступа к этому боту. Обратись к администратору.",
+        "none"
+      );
+      return res.status(200).end();
+    }
+
+    // Какое право нужно для каждой кнопки
+    const ACTION_RIGHTS = {
+      create_personal_task: "personal",
+      create_montazh_task: "montazh",
+      skip_montazh_files: "montazh",
+      create_bitrix_lead: "crm",
+      send_qr_payment_fiz: "qr",
+      open_templates: "templates",
+      send_template_card: "templates",
+      send_template_specification: "templates"
+    };
+
+    if (action && ACTION_RIGHTS[action] && !can(login, ACTION_RIGHTS[action])) {
+      userStates.delete(login);
+      await sendBotMessage(login, "Нет доступа к этой функции", "main");
+      return res.status(200).end();
+    }
+
+    if (action === "create_personal_task") {
       userStates.set(login, { step: "tracker_summary" });
       await sendBotMessage(login, "Напиши название задачи", "none");
       return res.status(200).end();
@@ -341,8 +401,8 @@ export default async function handler(req, res) {
     }
 
     if (action === "create_bitrix_lead") {
-      if (!user?.bitrixAssignedById) {
-        await sendBotMessage(login, "Нет доступа к CRM", "main");
+      if (!user.bitrixAssignedById) {
+        await sendBotMessage(login, "CRM для тебя пока не настроена", "main");
         return res.status(200).end();
       }
 
